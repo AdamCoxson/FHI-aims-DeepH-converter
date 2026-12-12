@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -16,13 +17,8 @@ import aims_soc_to_deeph as soc_mod  # noqa: E402
 from run_aims_soc_to_deeph import parse_soc_hamiltonian  # noqa: E402
 
 
-SIMPLE_MOS2_DIR = (
-    Path("/home/adam/work/FHI-aims/FHI-aims_rs_soc_hamiltonian_modifications/simple_mos2_calc")
-)
-LEGACY_BINARY_DIR = Path(
-    "/home/adam/work/ML-hamiltonians-workflow/sparsify_script_dev/sparsify_testing/"
-    "example_data/fhi_DFT_data/MoS2_1x1_000_exx+0.0032_eyy+0.0078/soc_tight"
-)
+SIMPLE_MOS2_DIR = Path(os.environ.get("FHIAIMS_SIMPLE_MOS2_DIR", "")) if os.environ.get("FHIAIMS_SIMPLE_MOS2_DIR") else Path("__unset_simple_mos2_fixture__")
+LEGACY_BINARY_DIR = Path(os.environ.get("FHIAIMS_LEGACY_BINARY_DIR", "")) if os.environ.get("FHIAIMS_LEGACY_BINARY_DIR") else Path("__unset_legacy_binary_fixture__")
 
 
 def _write_fortran_soc_bin(
@@ -292,9 +288,23 @@ class AimsSocToDeephTests(unittest.TestCase):
 
             b_auto = _read_deeph_blocks(out_auto / "soc-hamiltonian.h5")
             b_true = _read_deeph_blocks(out_true / "soc-hamiltonian.h5")
+            s_auto = _read_deeph_blocks(out_auto / "overlap.h5")
             self.assertLess(_max_hermiticity_error(b_auto), 1e-10)
             for k in b_auto:
                 np.testing.assert_allclose(b_auto[k], b_true[k], atol=1e-14)
+
+            # Basis-invariant SOC sign check on Mo (atom 0): xi_inv = -2 Tr(Ht^3)/Tr(Ht^2) > 0
+            H00 = b_auto[(0, 0, 0, 0, 0)]
+            S00 = s_auto[(0, 0, 0, 0, 0)]
+            n = H00.shape[0] // 2
+            H_scal = 0.5 * (H00[:n, :n] + H00[n:, n:])
+            H_soc = H00 - np.kron(np.eye(2), H_scal)
+            S_spin = np.kron(np.eye(2), S00) if S00.shape[0] == n else S00
+            evals, evecs = np.linalg.eigh(S_spin)
+            S_mhalf = (evecs * (evals ** -0.5)) @ evecs.conj().T
+            Ht = S_mhalf @ H_soc @ S_mhalf
+            xi_inv = -2.0 * np.real(np.trace(Ht @ Ht @ Ht)) / np.real(np.trace(Ht @ Ht))
+            self.assertGreater(xi_inv, 50.0, f"Expected positive Mo xi_inv (>50 eV), got {xi_inv:.4f} eV")
 
 
 if __name__ == "__main__":

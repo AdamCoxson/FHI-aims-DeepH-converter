@@ -1,7 +1,10 @@
 import numpy as np
 import h5py
+import io
 import json
 import collections
+import math
+import os
 from pathlib import Path
 from ase.io import read
 import re
@@ -91,7 +94,13 @@ basis ref:
 HARTREE_TO_EV = 27.2113845 # 27.211386
 
 _MALFORMED_SCI_RE = re.compile(
-    r'^[+-]?\d+\.\d+[+-]\d+$'
+    r'^[+-]?(?:\d+\.\d*|\.\d+)-\d{3,}$'
+)
+_POSITIVE_MALFORMED_SCI_RE = re.compile(
+    r'^(?P<mant>[+-]?(?:\d+\.\d*|\.\d+))\+(?P<exp>\d{3,})$'
+)
+_FERMI_LINE_RE = re.compile(
+    r'\|\s*Chemical potential \(Fermi level\)(?:\s+in\s+eV)?\s*:\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?)'
 )
 
 DEEPX_ELECTRIC_RESPONSE_FILENAME = "electric_response.h5"
@@ -114,12 +123,16 @@ FILES_IN_SOC_CANDIDATES = (
 )
 FILES_IN_SOC = "rs_soc_matrix.out"
 FILES_IN_H0 = "rs_hamiltonian0.out"
-FILES_IN_SPIN = ["rs_overlap.out", "rs_hamiltonian_up.out", "rs_hamiltonian_dn.out"]  # not support spin orbit coupling yet
+FILES_IN_SPIN = ["rs_overlap.out", "rs_hamiltonian_up.out", "rs_hamiltonian_dn.out"]
+FILES_IN_SPIN_DN_CANDIDATES = ("rs_hamiltonian_dn.out", "rs_hamiltonian_down.out")
 FILES_IN_SPIN_H0 = ["rs_hamiltonian0_up.out", "rs_hamiltonian0_dn.out"]
+FILES_IN_SPIN_H0_DN_CANDIDATES = ("rs_hamiltonian0_dn.out", "rs_hamiltonian0_down.out")
 FILES_IN_HDF5 = ["rs_overlap.h5", "rs_hamiltonian.h5"]
 FILES_IN_H0_HDF5 = "rs_hamiltonian0.h5"
 FILES_IN_SPIN_HDF5 = ["rs_overlap.h5", "rs_hamiltonian_up.h5", "rs_hamiltonian_down.h5"]
+FILES_IN_SPIN_DN_HDF5_CANDIDATES = ("rs_hamiltonian_dn.h5", "rs_hamiltonian_down.h5")
 FILES_IN_SPIN_H0_HDF5 = ["rs_hamiltonian0_up.h5", "rs_hamiltonian0_dn.h5"]
+FILES_IN_SPIN_H0_DN_HDF5_CANDIDATES = ("rs_hamiltonian0_dn.h5", "rs_hamiltonian0_down.h5")
 FILES_IN_ELECTRIC_RESPONSE = ["first_order_H_sparse_coord_2_spin_1.dat", "first_order_H_sparse_coord_3_spin_1.dat", "first_order_H_sparse_coord_1_spin_1.dat"]
 FILES_IN_MOMENTUM = ["rs_momentum_matrix2.dat", "rs_momentum_matrix3.dat", "rs_momentum_matrix1.dat"]
 FILES_OUT = [DEEPX_HAMILTONIAN_FILENAME, DEEPX_OVERLAP_FILENAME]
@@ -196,24 +209,19 @@ def _parse_struct(aims_dir_path: Path):
 
     return is_periodic, lat, site_positions, element, species, sort_idxs, total_occupation_num
 
-def _check_and_fix_basis_idx(aims_dir_path: Path):
+def _check_and_fix_basis_idx(aims_dir_path: Path) -> io.StringIO:
     '''
-    basis-indices.out file:
-        
-        >>>   (blank)
-        >>>   fn.   type   at.   n   l   m
-        >>>    1  atomic    1    1   0   0
-        >>>   ...
+    Repair >999-atom / >99999-basis Fortran width overflow (`***` / `*****`) in
+    `basis-indices.out` purely in memory without opening `basis-indices.out` in `'w'` mode.
 
-    we will check whether the at.(atom_index) is int, not *** (because of the aims output setting that write at. with I3, >999 atom will output ***.)
-    
-    and the at. match the order of n.
+    New-atom boundaries under `at. == '***'` are gated strictly on `type == 'atomic'`
+    with `n == 1, l == 0, m == 0`, so `hydro 1 s` polarization shells never corrupt atom IDs.
     '''
     basis_path = Path(aims_dir_path) / AIMS_BASIS_FILENAME
 
-    with open(basis_path, 'r') as bs_idx_file:
+    with open(basis_path, 'r', encoding='utf-8') as bs_idx_file:
         basis_info = bs_idx_file.readlines()
-    
+
     this_line_info = []
     prev_line_info = []
     this_line_atom_index = 1
@@ -228,8 +236,10 @@ def _check_and_fix_basis_idx(aims_dir_path: Path):
             continue
         if len(this_line_info) < 6:
             raise ValueError(f"Invalid basis line: {line_info}")
-        
+
         if len(prev_line_info) == 0:
+            this_line_basis_index = int(this_line_info[0])
+            this_line_atom_index = int(this_line_info[2])
             prev_line_info = this_line_info.copy()
             continue
 
@@ -237,45 +247,50 @@ def _check_and_fix_basis_idx(aims_dir_path: Path):
 
         try:
             this_line_basis_index = int(this_line_info[0])
-        except ValueError: #while ***
+        except ValueError:  # while *****
             this_line_basis_index = int(prev_line_info[0]) + 1
             this_line_info[0] = str(this_line_basis_index)
             line_modified = True
-        
+
         try:
             this_line_atom_index = int(this_line_info[2])  # if atom_index is int
-        except ValueError: # while ***
+        except ValueError:  # while ***
             line_modified = True
-            prev_n = int(prev_line_info[3])
+            this_type = this_line_info[1]
             this_n = int(this_line_info[3])
-            assert this_n > 0, f"Invalid basis line: {this_line_info}"
-            if this_n == 1:
-                assert (int(this_line_info[4]) == 0 and int(this_line_info[5]) == 0), f"Invalid basis line: {this_line_info}" # n=1, l=0, m=0
-                if this_n < prev_n:
-                    this_line_atom_index += 1
-                elif prev_n == 1: # H
-                    if (prev_line_info[1] == this_line_info[1] and prev_line_info[3] == this_line_info[3]
-                        and prev_line_info[4] == this_line_info[4] and prev_line_info[5] == this_line_info[5]):
-                        this_line_atom_index +=1
+            this_l = int(this_line_info[4])
+            this_m = int(this_line_info[5])
+            if this_n <= 0:
+                raise ValueError(f"Invalid basis line: {this_line_info}")
+            if this_type == "atomic" and this_n == 1:
+                if this_l != 0 or this_m != 0:
+                    raise ValueError(f"Invalid basis line: {this_line_info}")
+                this_line_atom_index += 1
             this_line_info[2] = str(this_line_atom_index)
-            
+
         if line_modified:
-            # basis_info = skips[0]+info[0]+skips[1]+info[1]+...
             basis_info[idx_line] = "".join([skips[i] + this_line_info[i] for i in range(len(this_line_info))]) + "\n"
-        
+
         prev_line_info = this_line_info.copy()
 
-    with open(basis_path, 'w') as bs_idx_file:
-        bs_idx_file.writelines(basis_info)
+    return io.StringIO("".join(basis_info))
 
-def _parse_basis(aims_dir_path: Path, atomic_num: int, species: list[str], sort_idxs: np.ndarray):
-    basis_path = Path(aims_dir_path) / AIMS_BASIS_FILENAME
+def _parse_basis(
+    aims_dir_path: Path,
+    atomic_num: int,
+    species: list[str],
+    sort_idxs: np.ndarray,
+    repaired_stream: io.StringIO | None = None,
+):
+    if repaired_stream is None:
+        repaired_stream = _check_and_fix_basis_idx(aims_dir_path)
+    repaired_text = repaired_stream.getvalue()
 
     basis_types = np.loadtxt(
-            basis_path, dtype=str, usecols=(1,), skiprows=2
+            io.StringIO(repaired_text), dtype=str, usecols=(1,), skiprows=2
         ) # 'atomic', 'ionic', 'hydro', ...
     basis_indices = np.loadtxt(
-            basis_path, 
+            io.StringIO(repaired_text),
             dtype=int, usecols=(0,2,3,4,5), skiprows=2
     ) # shape: [N_orb, 5], 5: i_orb, i_atom, n, l, m
     # !!!!!!!!!!!!!!! be careful with i_orb and i_atom are start from 1 !!!!!!!!!!!!!!!!!!!!!
@@ -444,34 +459,62 @@ column_index_hamiltonian
             -np.array(cell_indices, dtype=int), \
             start_idx_matrix, end_idx_matrix, col_idx
 
-def _fix_loadtxt(file_path: Path, dtype = np.float64):
-    """np.loadtxt wrapper that handles malformed Fortran scientific notation.
-        
-    When Fortran writes a number too small for the field width, it drops the 'E',
-    e.g. '-0.69828765656-139' instead of '-0.69828765656E-139'.
-    Such values are treated as 0.0.
+def _parse_fortran_float(token: str) -> float:
+    """Parse a float token from FHI-aims output, handling 3-digit Fortran exponents.
+
+    Negative 3+-digit exponents missing 'E' (e.g. '-0.69828765656-139') underflow to 0.0.
+    Positive 3+-digit exponents missing 'E' (e.g. '+0.12345678900+105') are repaired by
+    inserting 'E+', raising OverflowError if the resulting value exceeds IEEE-754 float64.
     """
     try:
-        return np.loadtxt(file_path, dtype)
+        val = float(token)
+        if not math.isfinite(val):
+            raise OverflowError(f"Non-finite float token: '{token}'")
+        return val
+    except ValueError:
+        if "D" in token or "d" in token:
+            try:
+                val = float(token.replace("D", "E").replace("d", "E"))
+                if not math.isfinite(val):
+                    raise OverflowError(f"Overflow in Fortran float token: '{token}'")
+                return val
+            except ValueError:
+                pass
+        if _MALFORMED_SCI_RE.match(token):
+            return 0.0
+        m_pos = _POSITIVE_MALFORMED_SCI_RE.match(token)
+        if m_pos is not None:
+            repaired = f"{m_pos.group('mant')}E+{m_pos.group('exp')}"
+            val = float(repaired)
+            if not math.isfinite(val):
+                raise OverflowError(
+                    f"Positive exponent overflow in Fortran float token: '{token}'"
+                )
+            return val
+        raise ValueError(f"Cannot parse token: '{token}'")
+
+
+def _fix_loadtxt(file_path: Path, dtype = np.float64):
+    """np.loadtxt wrapper that handles malformed Fortran scientific notation."""
+    try:
+        arr = np.loadtxt(file_path, dtype)
+        if not np.all(np.isfinite(arr)):
+            raise OverflowError(f"Non-finite value encountered while reading {file_path}")
+        return arr
+    except OverflowError:
+        raise
     except Exception:
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             lines = f.readlines()
         data = []
         for line in lines:
             tokens = line.split()
-            row = []
-            for token in tokens:
-                try:
-                    row.append(float(token))
-                except ValueError:
-                    if _MALFORMED_SCI_RE.match(token):
-                        row.append(0.0)
-                    else:
-                        raise ValueError(f"Cannot parse token: '{token}'")
-            if row:
-                data.append(row)
+            if not tokens:
+                continue
+            row = [_parse_fortran_float(token) for token in tokens]
+            data.append(row)
         arr = np.array(data, dtype=dtype)
-        if arr.shape[1] == 1:
+        if arr.ndim == 2 and arr.shape[1] == 1:
             arr = arr.ravel()
         return arr
 
@@ -491,49 +534,141 @@ def _read_ovlp(aims_dir_path: Path, n_ham_size: int):
     ovlp_path = Path(aims_dir_path) / FILES_IN[0]
     return _read_mx_val(ovlp_path, n_ham_size)
 
+def _resolve_spin_dn_path(aims_dir_path: Path, candidates: tuple[str, ...]) -> Path:
+    base = Path(aims_dir_path)
+    found: list[Path] = []
+    for name in candidates:
+        p = base / name
+        if p.is_file() and not any(os.path.samefile(p, ex) for ex in found):
+            found.append(p)
+    if len(found) > 1:
+        names = ", ".join(p.name for p in found)
+        raise ValueError(f"Ambiguous spin-down matrix files in {base}: {names}")
+    if not found:
+        raise FileNotFoundError(
+            f"No spin-down matrix file found in {base} (searched: {', '.join(candidates)})"
+        )
+    return found[0]
+
 def _read_ham(aims_dir_path: Path, n_ham_size: int, spinful: bool, minus_H0: bool = False):
+    base = Path(aims_dir_path)
     if spinful:
-        ham_up_path = Path(aims_dir_path) / FILES_IN_SPIN[1]
-        ham_dn_path = Path(aims_dir_path) / FILES_IN_SPIN[2]
+        if (base / FILES_IN[1]).is_file():
+            raise ValueError(
+                f"Ambiguous Hamiltonian files in {base}: unpolarized {FILES_IN[1]} coexists "
+                f"with spin collinear setting"
+            )
+        ham_up_path = base / FILES_IN_SPIN[1]
+        ham_dn_path = _resolve_spin_dn_path(base, FILES_IN_SPIN_DN_CANDIDATES)
         ham_up_values = _read_mx_val(ham_up_path, n_ham_size) * HARTREE_TO_EV
         ham_dn_values = _read_mx_val(ham_dn_path, n_ham_size) * HARTREE_TO_EV
         if minus_H0:
-            ham0_up_path = Path(aims_dir_path) / FILES_IN_SPIN_H0[0]
-            ham0_dn_path = Path(aims_dir_path) / FILES_IN_SPIN_H0[1]
+            ham0_up_path = base / FILES_IN_SPIN_H0[0]
+            ham0_dn_path = _resolve_spin_dn_path(base, FILES_IN_SPIN_H0_DN_CANDIDATES)
             ham0_up_values = _read_mx_val(ham0_up_path, n_ham_size) * HARTREE_TO_EV
             ham0_dn_values = _read_mx_val(ham0_dn_path, n_ham_size) * HARTREE_TO_EV
             ham_up_values -= ham0_up_values
             ham_dn_values -= ham0_dn_values
         return ham_up_values, ham_dn_values
     else:
-        ham_path = Path(aims_dir_path) / FILES_IN[1]
+        if (base / FILES_IN_SPIN[1]).is_file() or any((base / c).is_file() for c in FILES_IN_SPIN_DN_CANDIDATES):
+            raise ValueError(
+                f"Ambiguous Hamiltonian files in {base}: spin-collinear Hamiltonian files "
+                f"coexist with non-collinear control.in"
+            )
+        ham_path = base / FILES_IN[1]
         ham_values = _read_mx_val(ham_path, n_ham_size) * HARTREE_TO_EV
         if minus_H0:
-            ham0_path = Path(aims_dir_path) / FILES_IN_H0
-            ham0_values = _read_mx_val(ham0_path, n_ham_size) * HARTREE_TO_EV
+            ham0_plain_path = base / FILES_IN_H0
+            ham0_values = _read_mx_val(ham0_plain_path, n_ham_size) * HARTREE_TO_EV
             ham_values -= ham0_values
         return ham_values
 
 def _read_ham0(aims_dir_path: Path, n_ham_size: int, spinful: bool):
+    base = Path(aims_dir_path)
     if spinful:
-        ham0_up_path = Path(aims_dir_path) / FILES_IN_SPIN_H0[0]
-        ham0_dn_path = Path(aims_dir_path) / FILES_IN_SPIN_H0[1]
+        ham0_up_path = base / FILES_IN_SPIN_H0[0]
+        ham0_dn_path = _resolve_spin_dn_path(base, FILES_IN_SPIN_H0_DN_CANDIDATES)
         ham0_up_values = _read_mx_val(ham0_up_path, n_ham_size) * HARTREE_TO_EV
         ham0_dn_values = _read_mx_val(ham0_dn_path, n_ham_size) * HARTREE_TO_EV
         return ham0_up_values, ham0_dn_values
     else:
-        ham0_path = Path(aims_dir_path) / FILES_IN_H0
-        ham0_values = _read_mx_val(ham0_path, n_ham_size) * HARTREE_TO_EV
+        ham0_plain_path = base / FILES_IN_H0
+        ham0_values = _read_mx_val(ham0_plain_path, n_ham_size) * HARTREE_TO_EV
         return ham0_values
 
+def _parse_requested_soc_format(aims_dir_path: Path) -> str | None:
+    """Return 'plain', 'binary', or None from `output rs_soc_matrix` in control.in."""
+    ctrl_path = Path(aims_dir_path) / AIMS_CONTROL_FILENAME
+    if not ctrl_path.is_file():
+        return None
+    requested: str | None = None
+    with open(ctrl_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw_line in f:
+            clean = raw_line.split("#", 1)[0].strip()
+            if not clean:
+                continue
+            tokens = clean.split()
+            if len(tokens) >= 2 and tokens[0].lower() == "output" and tokens[1].lower() in (
+                "rs_soc_matrix",
+                "realspace_soc_matrix",
+            ):
+                if len(tokens) < 3:
+                    continue
+                fmt = tokens[2].lower()
+                if fmt not in ("plain", "binary"):
+                    raise ValueError(
+                        f"Unsupported 'output rs_soc_matrix' format {tokens[2]!r} in {ctrl_path} "
+                        f"(expected 'plain' or 'binary')"
+                    )
+                if requested is not None and requested != fmt:
+                    raise ValueError(
+                        f"Conflicting 'output rs_soc_matrix' format directives in {ctrl_path}: "
+                        f"{requested!r} vs {fmt!r}"
+                    )
+                requested = fmt
+    return requested
+
+
 def _find_soc_matrix_file(aims_dir_path: Path) -> tuple[Path, bool]:
-    """Locate the SOC matrix file, preferring binary over plain text."""
+    """Locate the SOC matrix file, honoring `control.in` `output rs_soc_matrix` format when present."""
     base = Path(aims_dir_path)
-    for filename, is_binary in FILES_IN_SOC_CANDIDATES:
-        candidate = base / filename
-        if candidate.is_file():
-            return candidate, is_binary
-    searched = ", ".join(name for name, _ in FILES_IN_SOC_CANDIDATES)
+    requested_fmt = _parse_requested_soc_format(base)
+    if requested_fmt == "plain":
+        candidates = tuple((name, is_bin) for name, is_bin in FILES_IN_SOC_CANDIDATES if not is_bin)
+    elif requested_fmt == "binary":
+        candidates = tuple((name, is_bin) for name, is_bin in FILES_IN_SOC_CANDIDATES if is_bin)
+    else:
+        candidates = FILES_IN_SOC_CANDIDATES
+        # Guard against mixed Nov26 + legacy binary collision in auto discovery
+        nov_bin = base / "rs_soc_matrix.bin"
+        leg_bin = base / "realspace_soc_matrix_unfmttd.out"
+        if nov_bin.is_file() and leg_bin.is_file() and not os.path.samefile(nov_bin, leg_bin):
+            raise ValueError(
+                f"Ambiguous binary SOC files in {base}: both rs_soc_matrix.bin and "
+                f"realspace_soc_matrix_unfmttd.out exist"
+            )
+
+    if requested_fmt in ("plain", "binary"):
+        existing_fmt = []
+        for name, is_bin in candidates:
+            p = base / name
+            if p.is_file() and not any(os.path.samefile(p, ex[0]) for ex in existing_fmt):
+                existing_fmt.append((p, is_bin))
+        if len(existing_fmt) > 1:
+            names = ", ".join(p.name for p, _ in existing_fmt)
+            raise ValueError(
+                f"Ambiguous {requested_fmt} SOC matrix files in {base}: {names}"
+            )
+        if len(existing_fmt) == 1:
+            return existing_fmt[0]
+    else:
+        for filename, is_binary in candidates:
+            candidate = base / filename
+            if candidate.is_file():
+                return candidate, is_binary
+
+    searched = ", ".join(name for name, _ in candidates)
     raise FileNotFoundError(
         f"No real-space SOC matrix file found in {base} (searched: {searched})"
     )
@@ -606,7 +741,7 @@ def _read_soc_binary_raw(soc_path: Path, n_ham_size: int) -> np.ndarray:
 
 def _read_soc_plain_raw(soc_path: Path, n_ham_size: int) -> np.ndarray:
     """Read plain-text SOC matrix in Hartree."""
-    with open(soc_path, "r") as f:
+    with open(soc_path, "r", encoding="utf-8") as f:
         lines = f.readlines()
     if lines and len(lines[0].split()) == 2:
         lines = lines[1:]  # Skip header (n_ham_size, 3)
@@ -616,7 +751,7 @@ def _read_soc_plain_raw(soc_path: Path, n_ham_size: int) -> np.ndarray:
         tokens = line.split()
         if not tokens:
             continue
-        data.append([float(x) for x in tokens])
+        data.append([_parse_fortran_float(x) for x in tokens])
     soc_data = np.array(data, dtype=np.float64)
 
     if soc_data.shape[0] == n_ham_size + 1:
@@ -776,58 +911,72 @@ def _read_ovlp_hdf5(aims_dir_path: Path, n_ham_size: int):
     return _read_mx_val_hdf5(ovlp_path, n_ham_size)
 
 def _read_ham_hdf5(aims_dir_path: Path, n_ham_size: int, spinful: bool, minus_H0: bool = False):
+    base = Path(aims_dir_path)
     if spinful:
-        ham_up_path = Path(aims_dir_path) / FILES_IN_SPIN_HDF5[1]
-        ham_dn_path = Path(aims_dir_path) / FILES_IN_SPIN_HDF5[2]
+        if (base / FILES_IN_HDF5[1]).is_file():
+            raise ValueError(
+                f"Ambiguous HDF5 Hamiltonian files in {base}: unpolarized {FILES_IN_HDF5[1]} "
+                f"coexists with spin collinear setting"
+            )
+        ham_up_path = base / FILES_IN_SPIN_HDF5[1]
+        ham_dn_path = _resolve_spin_dn_path(base, FILES_IN_SPIN_DN_HDF5_CANDIDATES)
         ham_up_values = _read_mx_val_hdf5(ham_up_path, n_ham_size) * HARTREE_TO_EV
         ham_dn_values = _read_mx_val_hdf5(ham_dn_path, n_ham_size) * HARTREE_TO_EV
         if minus_H0:
-            ham0_up_path = Path(aims_dir_path) / FILES_IN_SPIN_H0_HDF5[0]
-            ham0_dn_path = Path(aims_dir_path) / FILES_IN_SPIN_H0_HDF5[1]
+            ham0_up_path = base / FILES_IN_SPIN_H0_HDF5[0]
+            ham0_dn_path = _resolve_spin_dn_path(base, FILES_IN_SPIN_H0_DN_HDF5_CANDIDATES)
             ham0_up_values = _read_mx_val_hdf5(ham0_up_path, n_ham_size) * HARTREE_TO_EV
             ham0_dn_values = _read_mx_val_hdf5(ham0_dn_path, n_ham_size) * HARTREE_TO_EV
             ham_up_values -= ham0_up_values
             ham_dn_values -= ham0_dn_values
         return ham_up_values, ham_dn_values
     else:
-        ham_path = Path(aims_dir_path) / FILES_IN_HDF5[1]
+        if (base / FILES_IN_SPIN_HDF5[1]).is_file() or any(
+            (base / c).is_file() for c in FILES_IN_SPIN_DN_HDF5_CANDIDATES
+        ):
+            raise ValueError(
+                f"Ambiguous HDF5 Hamiltonian files in {base}: spin-collinear HDF5 files "
+                f"coexist with non-collinear control.in"
+            )
+        ham_path = base / FILES_IN_HDF5[1]
         ham_values = _read_mx_val_hdf5(ham_path, n_ham_size) * HARTREE_TO_EV
         if minus_H0:
-            ham0_path = Path(aims_dir_path) / FILES_IN_H0_HDF5
+            ham0_path = base / FILES_IN_H0_HDF5
             ham0_values = _read_mx_val_hdf5(ham0_path, n_ham_size) * HARTREE_TO_EV
             ham_values -= ham0_values
         return ham_values
 
 def _read_ham0_hdf5(aims_dir_path: Path, n_ham_size: int, spinful: bool):
+    base = Path(aims_dir_path)
     if spinful:
-        ham0_up_path = Path(aims_dir_path) / FILES_IN_SPIN_H0_HDF5[0]
-        ham0_dn_path = Path(aims_dir_path) / FILES_IN_SPIN_H0_HDF5[1]
-        ham0_up_values = _read_mx_val(ham0_up_path, n_ham_size) * HARTREE_TO_EV
-        ham0_dn_values = _read_mx_val(ham0_dn_path, n_ham_size) * HARTREE_TO_EV
-        return ham0_up_values, ham_dn_values
+        ham0_up_path = base / FILES_IN_SPIN_H0_HDF5[0]
+        ham0_dn_path = _resolve_spin_dn_path(base, FILES_IN_SPIN_H0_DN_HDF5_CANDIDATES)
+        ham0_up_values = _read_mx_val_hdf5(ham0_up_path, n_ham_size) * HARTREE_TO_EV
+        ham0_dn_values = _read_mx_val_hdf5(ham0_dn_path, n_ham_size) * HARTREE_TO_EV
+        return ham0_up_values, ham0_dn_values
     else:
         ham0_path = Path(aims_dir_path) / FILES_IN_H0_HDF5
-        ham0_values = _read_mx_val(ham0_path, n_ham_size) * HARTREE_TO_EV
+        ham0_values = _read_mx_val_hdf5(ham0_path, n_ham_size) * HARTREE_TO_EV
         return ham0_values
 
 def _read_fermi(aims_dir_path: Path):
     log_path = Path(aims_dir_path) / FILES_LOG
     fermi_energy = 0.0
     '''
-    ref:
+    Matches both scalar-relativistic and post-SOC FHI-aims Fermi lines:
         | Chemical potential (Fermi level):    -5.35075436 eV
+        | Chemical potential (Fermi level) in eV                 : -.49989221E+01
     '''
-    with open(log_path, 'r') as f:
-        lines = f.readlines()
-    for line in lines:
-        if "| Chemical potential (Fermi level):" in line:
-            fermi_energy = float(line.split(':')[-1].split()[0].strip())
-            continue
+    with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+        for line in f:
+            m = _FERMI_LINE_RE.search(line)
+            if m is not None:
+                fermi_energy = _parse_fortran_float(m.group(1))
     return fermi_energy
 
-def _trans_mxs_to_R_dict(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray, col_idx:np.ndarray, 
+def _trans_mxs_to_R_dict(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray, col_idx:np.ndarray,
                           cell_indices:np.ndarray, orbit_quantity_list: list[int], phase_factor: np.ndarray,
-                          mxs: list[np.ndarray], n_cells:int, n_basis:int, sub_idx:np.ndarray, symm:bool = True, symm_signs: list[int] = None, tolerance: float = 1e-3, apply_legacy_soc_sign: bool = True):
+                          mxs: list[np.ndarray], n_cells:int, n_basis:int, sub_idx:np.ndarray, symm:bool = True, symm_signs: list[int] = None, tolerance: float = 1e-4, apply_legacy_soc_sign: bool = True):
     '''
     deeph data structure ref:
         atom_pairs: (n_atom_pairs, 5), int
@@ -844,6 +993,7 @@ def _trans_mxs_to_R_dict(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray,
     if symm_signs is None:
         symm_signs = [1] * num_mx
     mx_R:dict[tuple, list[np.ndarray]] = {}
+    pop_R:dict[tuple, list[np.ndarray]] = {}
 
     for idx_R in range(n_cells):
         nR:np.ndarray = cell_indices[idx_R] # (R1, R2, R3)
@@ -857,20 +1007,32 @@ def _trans_mxs_to_R_dict(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray,
             for idx_in_val in range(start_idx_in_val, end_idx_in_val):
                 idx_j_basis = col_idx[idx_in_val]  # old orb index
                 j_atom = sub_idx[idx_j_basis, 0]
-                R_key = (nR[0], nR[1], nR[2], i_atom, j_atom)
-                R_hermi_key = (-nR[0], -nR[1], -nR[2], j_atom, i_atom)
-                if R_key not in mx_R.keys():
-                    mx_R[R_key] = [np.zeros((orbit_quantity_list[i_atom], orbit_quantity_list[j_atom])
-                                            , dtype=mx.dtype) for mx in mxs]
-                if R_hermi_key not in mx_R.keys():
-                    mx_R[R_hermi_key] = [np.zeros((orbit_quantity_list[j_atom], orbit_quantity_list[i_atom])
-                                                 , dtype=mx.dtype) for mx in mxs]
+                R_key = (int(nR[0]), int(nR[1]), int(nR[2]), int(i_atom), int(j_atom))
+                R_hermi_key = (-int(nR[0]), -int(nR[1]), -int(nR[2]), int(j_atom), int(i_atom))
+                if R_key not in mx_R:
+                    mx_R[R_key] = [
+                        np.zeros((orbit_quantity_list[i_atom], orbit_quantity_list[j_atom]), dtype=mx.dtype)
+                        for mx in mxs
+                    ]
+                    pop_R[R_key] = [
+                        np.zeros((orbit_quantity_list[i_atom], orbit_quantity_list[j_atom]), dtype=bool)
+                        for _ in mxs
+                    ]
+                if R_hermi_key not in mx_R:
+                    mx_R[R_hermi_key] = [
+                        np.zeros((orbit_quantity_list[j_atom], orbit_quantity_list[i_atom]), dtype=mx.dtype)
+                        for mx in mxs
+                    ]
+                    pop_R[R_hermi_key] = [
+                        np.zeros((orbit_quantity_list[j_atom], orbit_quantity_list[i_atom]), dtype=bool)
+                        for _ in mxs
+                    ]
                 # fill in values
                 idx_row_sub = sub_idx[idx_i_basis, 2]
                 idx_col_sub = sub_idx[idx_j_basis, 2]
                 for mx_idx in range(num_mx):
                     single_val = mxs[mx_idx][idx_in_val] * phase_factor[idx_i_basis] * phase_factor[idx_j_basis]
-                    
+
                     # Fix for FHI-aims Category A diagonal symmetry bug (legacy 260530 builds only)
                     # If this is a SOC matrix (symm_signs == -1), and it's a diagonal element
                     # (same orbital) with R != 0, enforce antisymmetry consistently when requested.
@@ -878,21 +1040,54 @@ def _trans_mxs_to_R_dict(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray,
                         if not _is_canonical_positive_R(nR):
                             single_val = -single_val
 
-                    mx_R[R_key][mx_idx][idx_row_sub, idx_col_sub] = single_val
-                    # Fill Hermitian Part
-                    # For Spin-Orbit Coupling with Complex Hamiltonian, need conjugate here
-                    # But standard FHI-aims text output usually Real (or separated). 
-                    # Assuming Real for now based on dtype=float load.
-                    # MODIFIED tolerance from 1e-6 to 1e-4 for integration grid noise
+                    # FHI-aims CSC stores upper-triangle (+R_aims, i_row <= j_col) where
+                    # idx_i_basis = j_col, idx_j_basis = i_row, and nR = -R_aims.
+                    # Placing into R_key = (-R_aims, j_atom, i_atom)[j_loc, i_loc] is the
+                    # transpose partner of (+R_aims, i_atom, j_atom)[i_loc, j_loc], so
+                    # antisymmetric matrices (symm_signs == -1) must be negated at R_key
+                    # and kept positive at R_hermi_key.
+                    val_R_key = single_val * symm_signs[mx_idx]
+                    if pop_R[R_key][mx_idx][idx_row_sub, idx_col_sub]:
+                        existing_r = mx_R[R_key][mx_idx][idx_row_sub, idx_col_sub]
+                        if abs(existing_r - val_R_key) >= tolerance:
+                            raise ValueError(
+                                f"Hermitian check failed for mx_idx={mx_idx} at R={nR}, "
+                                f"atom pair=({i_atom},{j_atom}), orb=({idx_i_basis},{idx_j_basis}): "
+                                f"existing={existing_r}, new={val_R_key}, tolerance={tolerance}"
+                            )
+                    mx_R[R_key][mx_idx][idx_row_sub, idx_col_sub] = val_R_key
+                    pop_R[R_key][mx_idx][idx_row_sub, idx_col_sub] = True
                     if symm:
-                        single_hermi = single_val * symm_signs[mx_idx]
-                        if abs(mx_R[R_hermi_key][mx_idx][idx_col_sub, idx_row_sub]) <= 1e-10:
+                        single_hermi = single_val  # == val_R_key * symm_signs[mx_idx]
+                        if not pop_R[R_hermi_key][mx_idx][idx_col_sub, idx_row_sub]:
                             mx_R[R_hermi_key][mx_idx][idx_col_sub, idx_row_sub] = single_hermi  # real matrix assumed
+                            pop_R[R_hermi_key][mx_idx][idx_col_sub, idx_row_sub] = True
                         else:
-                            if abs(mx_R[R_hermi_key][mx_idx][idx_col_sub, idx_row_sub] - single_hermi) >= tolerance:
-                                print(f"Hermitian check failed for mx_idx={mx_idx} at R={nR}, atom pair=({i_atom},{j_atom}), orb=({idx_i_basis},{idx_j_basis})")
-                                print(f"Existing value: {mx_R[R_hermi_key][mx_idx][idx_col_sub, idx_row_sub]}, New single_hermi: {single_hermi}, original single_val: {single_val}, phase1: {phase_factor[idx_i_basis]}, phase2: {phase_factor[idx_j_basis]}")
-                                assert False, f"Hermitian check failed at R={nR}"
+                            existing_h = mx_R[R_hermi_key][mx_idx][idx_col_sub, idx_row_sub]
+                            if abs(existing_h - single_hermi) >= tolerance:
+                                raise ValueError(
+                                    f"Hermitian check failed for mx_idx={mx_idx} at R={nR}, "
+                                    f"atom pair=({i_atom},{j_atom}), orb=({idx_i_basis},{idx_j_basis}): "
+                                    f"existing={existing_h}, new={single_hermi}, tolerance={tolerance}"
+                                )
+
+    if symm:
+        # Enforce exact 0.5 * (H(R) + H(-R)^dagger) Hermiticity / antisymmetry after validation
+        visited_keys: set[tuple] = set()
+        for key in list(mx_R.keys()):
+            if key in visited_keys:
+                continue
+            neg_key = (-key[0], -key[1], -key[2], key[4], key[3])
+            visited_keys.add(key)
+            visited_keys.add(neg_key)
+            for mx_idx in range(num_mx):
+                sign = symm_signs[mx_idx]
+                if key == neg_key:
+                    mx_R[key][mx_idx] = 0.5 * (mx_R[key][mx_idx] + sign * mx_R[key][mx_idx].T)
+                else:
+                    avg = 0.5 * (mx_R[key][mx_idx] + sign * mx_R[neg_key][mx_idx].T)
+                    mx_R[key][mx_idx] = avg
+                    mx_R[neg_key][mx_idx] = sign * avg.T
 
     return num_mx, mx_R
 
@@ -913,26 +1108,26 @@ def _trans_R_dict_to_entries(mx_R: dict[tuple, list[np.ndarray]], num_mx: int):
         chunk_boundaries[idx_pair + 1] = chunk_boundaries[idx_pair] + n_rows * n_cols
         idx_pair += 1
     entries = [ np.concatenate(entries_sublist) for entries_sublist in entries_lst ]
-    
+
     return atom_pairs, chunk_boundaries, chunk_shapes, entries
 
-def _trans_mxs_to_entries(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray, col_idx:np.ndarray, 
+def _trans_mxs_to_entries(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray, col_idx:np.ndarray,
                           cell_indices:np.ndarray, orbit_quantity_list: list[int], phase_factor: np.ndarray,
-                          mxs: list[np.ndarray], n_cells:int, n_basis:int, sub_idx:np.ndarray, symm:bool = True, symm_signs: list[int] = None, tolerance: float = 1e-3, apply_legacy_soc_sign: bool = True):
-    
-    num_mx, mx_R = _trans_mxs_to_R_dict(start_idx_matrix, end_idx_matrix, col_idx, cell_indices, orbit_quantity_list, 
+                          mxs: list[np.ndarray], n_cells:int, n_basis:int, sub_idx:np.ndarray, symm:bool = True, symm_signs: list[int] = None, tolerance: float = 1e-4, apply_legacy_soc_sign: bool = True):
+
+    num_mx, mx_R = _trans_mxs_to_R_dict(start_idx_matrix, end_idx_matrix, col_idx, cell_indices, orbit_quantity_list,
                                         phase_factor, mxs, n_cells, n_basis, sub_idx, symm=symm, symm_signs=symm_signs, tolerance=tolerance, apply_legacy_soc_sign=apply_legacy_soc_sign)
 
     atom_pairs, chunk_boundaries, chunk_shapes, entries = _trans_R_dict_to_entries(mx_R, num_mx)
 
     return atom_pairs, chunk_boundaries, chunk_shapes, entries
 
-def _trans_electric_response_to_entries(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray, col_idx:np.ndarray, 
+def _trans_electric_response_to_entries(start_idx_matrix:np.ndarray, end_idx_matrix:np.ndarray, col_idx:np.ndarray,
                           cell_indices:np.ndarray, orbit_quantity_list: list[int], phase_factor: np.ndarray,
                           first_order_matrices: list[np.ndarray], n_cells:int, n_basis:int, sub_idx:np.ndarray, symm: bool = True):
-    
+
     assert len(first_order_matrices) == 3, "Expected three first-order matrices for electric response"
-    _, mx_R = _trans_mxs_to_R_dict(start_idx_matrix, end_idx_matrix, col_idx, cell_indices, orbit_quantity_list, 
+    _, mx_R = _trans_mxs_to_R_dict(start_idx_matrix, end_idx_matrix, col_idx, cell_indices, orbit_quantity_list,
                                         phase_factor, first_order_matrices, n_cells, n_basis, sub_idx, symm=symm)
 
     first_order_mx_R: dict[tuple[int, int, int, int, int], list[np.ndarray]] = {}
@@ -948,10 +1143,10 @@ def _trans_electric_response_to_entries(start_idx_matrix:np.ndarray, end_idx_mat
 
 class PeriodicAimsDataTranslator:
     def __init__(self,
-        aims_data_dir, deeph_data_dir, 
+        aims_data_dir, deeph_data_dir,
         export_H=True, export_H0=False,
         export_rho=False, export_r=False,
-        minus_H0 = False, tolerance: float = 1e-3,
+        minus_H0 = False, tolerance: float = 1e-4,
         n_jobs=-1, n_tier=0, legacy_soc_sign: str | bool = "auto"
     ):
         self.aims_data_dir = Path(aims_data_dir)
@@ -967,12 +1162,10 @@ class PeriodicAimsDataTranslator:
         self.legacy_soc_sign = _normalize_legacy_soc_sign(legacy_soc_sign)
         self.deeph_data_dir.mkdir(parents=True, exist_ok=True)
 
-
-
     @staticmethod
     def transfer_one_aims_to_deeph(dir_name: str, aims_path: Path, deeph_path: Path,
                                   export_H = True,  export_H0 = False,
-                                  export_rho=False, export_r=False, minus_H0=False, tolerance: float = 1e-3,
+                                  export_rho=False, export_r=False, minus_H0=False, tolerance: float = 1e-4,
                                   legacy_soc_sign: str | bool = "auto"):
         aims_dir_path = aims_path / dir_name
         if not aims_dir_path.is_dir():
@@ -985,8 +1178,8 @@ class PeriodicAimsDataTranslator:
 
 class FHIAimsReader:
     def __init__(self, aims_path: str | Path, deeph_path: str | Path,
-                export_H = True,  export_H0 = False, 
-                export_rho=False, export_r=False, tolerance: float = 1e-3,
+                export_H = True,  export_H0 = False,
+                export_rho=False, export_r=False, tolerance: float = 1e-4,
                 legacy_soc_sign: str | bool = "auto"):
         self.aims_path = Path(aims_path)
         self.deeph_path = Path(deeph_path)
@@ -1004,11 +1197,11 @@ class FHIAimsReader:
         self.is_periodic, self.lat, self.site_positions, \
         self.element, self.species, sort_idxs, self.total_occ_num = _parse_struct(self.aims_path)
         assert self.is_periodic, "Only periodic system is supported!"
-        # ------------ basis info from basis-indices.out ------------
-        _check_and_fix_basis_idx(self.aims_path)
+        # ------------ basis info from basis-indices.out (repaired in memory) ------------
+        repaired_basis = _check_and_fix_basis_idx(self.aims_path)
         self.phase_factor, self.orbit_quantity_list, self.atom_elem_dict, \
         self.elem_orb_map, self.basis_trans_index, N_atom, N_orb, self.sub_idx = _parse_basis(
-            self.aims_path, len(self.element), self.species, sort_idxs
+            self.aims_path, len(self.element), self.species, sort_idxs, repaired_stream=repaired_basis
         )
             # check
         assert N_atom == len(self.element), "Atom number not match!"
@@ -1017,42 +1210,59 @@ class FHIAimsReader:
         self.n_ham_size, self.n_cells, self.n_basis, self.cell_indices, \
         self.start_idx_matrix, self.end_idx_matrix, self.col_idx = _read_mx_indices(self.aims_path)
             # check
-        assert N_orb == sum(self.orbit_quantity_list) == self.n_basis, "Basis number not match!" 
+        assert N_orb == sum(self.orbit_quantity_list) == self.n_basis, "Basis number not match!"
         # ------------ matrix values from rs_overlap.out and rs_hamiltonian.out ------------
         self.mx_lst = []
         if self.aims_data_type == 'plain':
             self.mx_lst.append(_read_ovlp(self.aims_path, self.n_ham_size))
             if self.export_H:
-                if self.spinful:
-                    ham_up_values, ham_dn_values = _read_ham(self.aims_path, self.n_ham_size, self.spinful, minus_H0=minus_H0)
-                    self.mx_lst.append(ham_up_values)
-                    self.mx_lst.append(ham_dn_values)
-                elif self.spin_orbit:
-                    h_scal = _read_ham(self.aims_path, self.n_ham_size, spinful=False, minus_H0=minus_H0)
-                    pi_x, pi_y, pi_z = _read_soc_matrices(self.aims_path, self.n_ham_size)
-                    self.mx_lst.append(h_scal)
-                    self.mx_lst.append(pi_x)
-                    self.mx_lst.append(pi_y)
-                    self.mx_lst.append(pi_z)
+                if self.spin_orbit:
+                    if self.spinful:
+                        ham_up_values, ham_dn_values = _read_ham(
+                            self.aims_path, self.n_ham_size, spinful=True, minus_H0=minus_H0
+                        )
+                        pi_x, pi_y, pi_z = _read_soc_matrices(self.aims_path, self.n_ham_size)
+                        self.mx_lst.extend([ham_up_values, ham_dn_values, pi_x, pi_y, pi_z])
+                    else:
+                        h_scal = _read_ham(self.aims_path, self.n_ham_size, spinful=False, minus_H0=minus_H0)
+                        pi_x, pi_y, pi_z = _read_soc_matrices(self.aims_path, self.n_ham_size)
+                        self.mx_lst.extend([h_scal, pi_x, pi_y, pi_z])
+                elif self.spinful:
+                    ham_up_values, ham_dn_values = _read_ham(
+                        self.aims_path, self.n_ham_size, spinful=True, minus_H0=minus_H0
+                    )
+                    self.mx_lst.extend([ham_up_values, ham_dn_values])
                 else:
-                    self.mx_lst.append(_read_ham(self.aims_path, self.n_ham_size, self.spinful, minus_H0=minus_H0))
+                    self.mx_lst.append(_read_ham(self.aims_path, self.n_ham_size, spinful=False, minus_H0=minus_H0))
             if self.export_H0:
-                if self.spinful:
-                    ham0_up_values, ham0_dn_values = _read_ham0(self.aims_path, self.n_ham_size, self.spinful)
+                if self.spin_orbit:
+                    if self.spinful:
+                        if minus_H0:
+                            ham0_up_values, ham0_dn_values = _read_ham0(self.aims_path, self.n_ham_size, spinful=True)
+                        else:
+                            ham0_up_values, ham0_dn_values = _read_ham(
+                                self.aims_path, self.n_ham_size, spinful=True, minus_H0=False
+                            )
+                        self.ham0_lst = [ham0_up_values, ham0_dn_values]
+                    else:
+                        if minus_H0:
+                            self.ham0_lst = [_read_ham0(self.aims_path, self.n_ham_size, spinful=False)]
+                        else:
+                            self.ham0_lst = [_read_ham(self.aims_path, self.n_ham_size, spinful=False, minus_H0=False)]
+                elif self.spinful:
+                    ham0_up_values, ham0_dn_values = _read_ham0(self.aims_path, self.n_ham_size, spinful=True)
                     self.ham0_lst = [ham0_up_values, ham0_dn_values]
-                elif self.spin_orbit:
-                    self.ham0_lst = [_read_ham(self.aims_path, self.n_ham_size, spinful=False, minus_H0=False)]
                 else:
-                    self.ham0_lst = [_read_ham0(self.aims_path, self.n_ham_size, self.spinful)]
+                    self.ham0_lst = [_read_ham0(self.aims_path, self.n_ham_size, spinful=False)]
         elif self.aims_data_type == 'hdf5':
+            if self.spin_orbit:
+                raise NotImplementedError("SOC is not yet supported for hdf5 aims_data_type!")
             self.mx_lst.append(_read_ovlp_hdf5(self.aims_path, self.n_ham_size))
             if self.export_H:
                 if self.spinful:
                     ham_up_values, ham_dn_values = _read_ham_hdf5(self.aims_path, self.n_ham_size, self.spinful, minus_H0=minus_H0)
                     self.mx_lst.append(ham_up_values)
                     self.mx_lst.append(ham_dn_values)
-                elif self.spin_orbit:
-                    raise NotImplementedError("SOC is not yet supported for hdf5 aims_data_type!")
                 else:
                     self.mx_lst.append(_read_ham_hdf5(self.aims_path, self.n_ham_size, self.spinful, minus_H0=minus_H0))
             if self.export_H0:
@@ -1061,30 +1271,35 @@ class FHIAimsReader:
                     self.ham0_lst = [ham0_up_values, ham0_dn_values]
                 else:
                     self.ham0_lst = [_read_ham0_hdf5(self.aims_path, self.n_ham_size, self.spinful)]
-        
         else:
             raise ValueError(f"Unsupported aims_data_type: {self.aims_data_type}!")
         # ------------ transform to deeph data structure ------------
         symm_signs = None
         apply_legacy_soc_sign = False
         if self.spin_orbit:
-            # -MODIFIED signs to -1 for Pauli matrices to enforce antisymmetry
-            symm_signs = [1, 1, -1, -1, -1]
             if self.export_H:
+                if self.spinful:
+                    symm_signs = [1, 1, 1, -1, -1, -1]
+                    soc_components = (self.mx_lst[3], self.mx_lst[4], self.mx_lst[5])
+                else:
+                    symm_signs = [1, 1, -1, -1, -1]
+                    soc_components = (self.mx_lst[2], self.mx_lst[3], self.mx_lst[4])
                 if self.legacy_soc_sign == "auto":
                     apply_legacy_soc_sign = _detect_legacy_soc_sign(
                         self.start_idx_matrix,
                         self.end_idx_matrix,
                         self.col_idx,
                         self.cell_indices,
-                        (self.mx_lst[2], self.mx_lst[3], self.mx_lst[4]),
+                        soc_components,
                         self.n_cells,
                         self.n_basis,
                     )
                 else:
                     apply_legacy_soc_sign = (self.legacy_soc_sign == "true")
                 self.detected_legacy_soc_sign = apply_legacy_soc_sign
-            
+            else:
+                symm_signs = [1]
+
         self.atom_pairs, self.chunk_boundaries, self.chunk_shapes, self.entries_lst = _trans_mxs_to_entries(
             self.start_idx_matrix, self.end_idx_matrix, self.col_idx, self.cell_indices,
             self.orbit_quantity_list, self.phase_factor, self.mx_lst, self.n_cells, self.n_basis, self.sub_idx, symm_signs=symm_signs, tolerance=self.tolerance, apply_legacy_soc_sign=apply_legacy_soc_sign
@@ -1095,31 +1310,42 @@ class FHIAimsReader:
                 self.orbit_quantity_list, self.phase_factor, self.ham0_lst, self.n_cells, self.n_basis, self.sub_idx, tolerance=self.tolerance
             )
         # ------------ spin concatenate if necessary ------------
-        if self.spinful:
-            if  self.export_H:
+        if self.spin_orbit:
+            if self.export_H:
+                if self.spinful:
+                    h_up = self.entries_lst[1]
+                    h_dn = self.entries_lst[2]
+                    p_x = self.entries_lst[3]
+                    p_y = self.entries_lst[4]
+                    p_z = self.entries_lst[5]
+                    self.entries_lst = [self.entries_lst[0]]
+                    ham_spin_entries = self._soc_concatenate(h_up, p_x, p_y, p_z, h_dn=h_dn)
+                    self.entries_lst.append(ham_spin_entries)
+                else:
+                    h_s = self.entries_lst[1]
+                    p_x = self.entries_lst[2]
+                    p_y = self.entries_lst[3]
+                    p_z = self.entries_lst[4]
+                    self.entries_lst = [self.entries_lst[0]]
+                    ham_spin_entries = self._soc_concatenate(h_s, p_x, p_y, p_z)
+                    self.entries_lst.append(ham_spin_entries)
+            if self.export_H0:
+                if self.spinful:
+                    ham0_spin_entries = self._spin_concatenate(self.ham0_entries_lst[0], self.ham0_entries_lst[1])
+                else:
+                    h0_s = self.ham0_entries_lst[0]
+                    ham0_spin_entries = self._spin_concatenate(h0_s, h0_s)
+                self.ham0_entries_lst = [ham0_spin_entries]
+        elif self.spinful:
+            if self.export_H:
                 ham_up_entries = self.entries_lst[1]
                 ham_dn_entries = self.entries_lst[2]
                 # Reset entries list to keep only [0] (Overlap)
                 self.entries_lst = [self.entries_lst[0]]
-                
                 ham_spin_entries = self._spin_concatenate(ham_up_entries, ham_dn_entries)
-                
                 self.entries_lst.append(ham_spin_entries)
             if self.export_H0:
                 ham0_spin_entries = self._spin_concatenate(self.ham0_entries_lst[0], self.ham0_entries_lst[1])
-                self.ham0_entries_lst = [ham0_spin_entries]
-        elif self.spin_orbit:
-            if self.export_H:
-                h_s = self.entries_lst[1]
-                p_x = self.entries_lst[2]
-                p_y = self.entries_lst[3]
-                p_z = self.entries_lst[4]
-                self.entries_lst = [self.entries_lst[0]]
-                ham_spin_entries = self._soc_concatenate(h_s, p_x, p_y, p_z)
-                self.entries_lst.append(ham_spin_entries)
-            if self.export_H0:
-                h0_s = self.ham0_entries_lst[0]
-                ham0_spin_entries = self._spin_concatenate(h0_s, h0_s)
                 self.ham0_entries_lst = [ham0_spin_entries]
         # ------------ parse whether have electric response output file ---------------
         self.with_electric_response = _parse_whether_electric_response(self.aims_path)
@@ -1166,7 +1392,7 @@ class FHIAimsReader:
         self._dump_electric_response()
 
     def _spin_concatenate(self, up_entries, dn_entries):
-        
+
         entries_lst = []
         for idx_pair, _chunk_shape in enumerate(self.chunk_shapes):
             n_rows, n_cols = _chunk_shape
@@ -1175,11 +1401,11 @@ class FHIAimsReader:
             end = self.chunk_boundaries[idx_pair+1]
             block_up_flat = up_entries[start:end]
             block_dn_flat = dn_entries[start:end]
-            
+
             # Reshape to 2D
             block_up = block_up_flat.reshape(n_rows, n_cols)
             block_dn = block_dn_flat.reshape(n_rows, n_cols)
-            
+
             # Create 2x2 spinor block
             #   [ UU  UD ]
             #   [ DU  DD ]
@@ -1192,23 +1418,26 @@ class FHIAimsReader:
 
         return np.concatenate(entries_lst)
 
-    def _soc_concatenate(self, h_scal, p_x, p_y, p_z):
+    def _soc_concatenate(self, h_scal, p_x, p_y, p_z, h_dn=None):
         entries_lst = []
         for idx_pair, _chunk_shape in enumerate(self.chunk_shapes):
             n_rows, n_cols = _chunk_shape
             start = self.chunk_boundaries[idx_pair]
             end = self.chunk_boundaries[idx_pair+1]
-            
+
             b_h = h_scal[start:end].reshape(n_rows, n_cols)
             b_px = p_x[start:end].reshape(n_rows, n_cols)
             b_py = p_y[start:end].reshape(n_rows, n_cols)
             b_pz = p_z[start:end].reshape(n_rows, n_cols)
-            
+
             H_up_up = b_h - 1j * b_pz
             H_dn_dn = b_h + 1j * b_pz
+            if h_dn is not None:
+                b_h_dn = h_dn[start:end].reshape(n_rows, n_cols)
+                H_dn_dn = b_h_dn + 1j * b_pz
             H_up_dn = -1j * b_px - b_py
             H_dn_up = -1j * b_px + b_py
-            
+
             block_spin = np.zeros((2*n_rows, 2*n_cols), dtype=np.complex128)
             block_spin[0:n_rows, 0:n_cols] = H_up_up
             block_spin[n_rows:, n_cols:] = H_dn_dn
